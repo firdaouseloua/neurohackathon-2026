@@ -1,100 +1,233 @@
-"""The only file you need to change.
+"""Automated EEG quality assessment for the HABS dataset."""
 
-This one is the notebook's example feature, run over many recordings instead
-of one: load a resting-state recording with the dataset's own loader, take the
-Welch power spectrum of every electrode, and integrate 8-12 Hz to get absolute
-alpha power in uV^2. Explore in starting_notebooks/bdf_exploration.ipynb, then
-change this file -- it is the same computation, so the numbers agree.
-
-It is a starting point, not a suggestion about what to study.
-"""
-
-import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-#: The loader that comes with the notebook travels with your job, because
-#: `habs submit` uploads this repository. It reads the .record_map beside a
-#: recording, so it knows which of the 84 channels are electrodes and which
-#: are ECG, respiration, skin conductance or gaze -- and it puts the 166 Hz
-#: gaze samples on the same timeline as the 1 kHz signals.
-sys.path.insert(0, str(Path(__file__).resolve().parent / "starting_notebooks"))
-from bdf_loader import load_bdf  # noqa: E402
-
-#: BDF headers do not agree on a unit. MNE wants volts.
-TO_VOLTS = {"V": 1.0, "mV": 1e-3, "uV": 1e-6, "µV": 1e-6, "μV": 1e-6, "nV": 1e-9}
-
-BAND = (8.0, 12.0)          # alpha
-RECORDINGS = 3              # raise it once you know how long yours take
+from preprocessing.load_data import load_eeg
+from preprocessing.channel_metrics import assess_channel_quality
+from preprocessing.window_quality import assess_windows
 
 
-def alpha_power(bdf: Path) -> pd.DataFrame:
-    """Absolute alpha power per electrode, in uV^2. Notebook section 6."""
-    import mne
-    from scipy.integrate import trapezoid
+# Start small before processing the entire dataset.
+RECORDINGS = 3
+WINDOW_SECONDS = 5
 
-    raw, signals, channels = load_bdf(bdf)
-    electrodes = channels.loc[channels.mne_type == "eeg", "bdf_label"].tolist()
-    units = channels.set_index("bdf_label")["header_unit"].to_dict()
-    rate = float(raw.info["sfreq"])
 
-    volts = np.vstack([signals[ch].to_numpy() * TO_VOLTS[units[ch]] for ch in electrodes])
-    eeg = mne.io.RawArray(volts, mne.create_info(electrodes, rate, "eeg"), verbose="ERROR")
+def evaluate_detector(predicted, reference):
+    """Measure agreement with HABS channel exclusions."""
 
-    # A two-second window: long enough to resolve the alpha peak, short enough
-    # that Welch averages over many of them.
-    window = min(round(2 * rate), eeg.n_times)
-    spectrum = eeg.compute_psd(method="welch", fmin=0.5, fmax=min(48.0, rate / 2),
-                               n_fft=window, n_per_seg=window, n_overlap=window // 2,
-                               verbose=False)
-    psd, freqs = spectrum.get_data(return_freqs=True)
-    psd = psd * 1e12                                   # V^2/Hz -> uV^2/Hz
-    band = (freqs >= BAND[0]) & (freqs <= BAND[1])
+    tp = int((predicted & reference).sum())
+    fp = int((predicted & ~reference).sum())
+    fn = int((~predicted & reference).sum())
+    tn = int((~predicted & ~reference).sum())
 
-    return pd.DataFrame({
-        "channel": electrodes,
-        "alpha_uV2": trapezoid(psd[:, band], x=freqs[band], axis=1),
-        "seconds": eeg.n_times / rate,
-    })
+    precision = tp / (tp + fp) if tp + fp else np.nan
+    recall = tp / (tp + fn) if tp + fn else np.nan
+
+    f1 = (
+        2 * tp / (2 * tp + fp + fn)
+        if 2 * tp + fp + fn
+        else np.nan
+    )
+
+    return {
+        "TP": tp,
+        "FP": fp,
+        "FN": fn,
+        "TN": tn,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+    }
 
 
 def process(data_dir: Path, out_dir: Path) -> None:
-    """Read recordings from data_dir, write your results into out_dir.
+    """Run EEG quality assessment across recordings."""
 
-    data_dir is the dataset root, read-only and identical for every team:
-    data_dir/CURATED/P001/..., and on the platform also labels_train.csv,
-    markers.csv and participants_train.csv. Anything you write into out_dir
-    is kept.
+    data_dir = Path(data_dir)
+    out_dir = Path(out_dir)
 
-    The same code runs against sample/, which has the same layout.
-    """
-    # Named rather than globbed over everything. The dataset is 351 GB: the
-    # emotion-video recordings are 150-280 MB each, resting-state about 20.
-    recordings = sorted(data_dir.glob("CURATED/P*/P*_task-resting-state_*.bdf"))
-    print(f"{len(recordings)} resting-state recording(s) found; "
-          f"using up to {RECORDINGS}")
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    per_channel, summary = [], []
-    for bdf in recordings[:RECORDINGS]:
-        table = alpha_power(bdf)
-        table.insert(0, "recording", bdf.stem)
-        per_channel.append(table)
+    recordings = sorted(
+        data_dir.glob(
+            "CURATED/P*/P*_task-resting-state_*.bdf"
+        )
+    )
 
-        strongest = table.loc[table.alpha_uV2.idxmax()]
-        summary.append({
+    if not recordings:
+        raise FileNotFoundError(
+            f"No resting-state recordings found in {data_dir}"
+        )
+
+    if RECORDINGS is not None:
+        recordings = recordings[:RECORDINGS]
+
+    print(f"Processing {len(recordings)} recordings")
+
+    channel_tables = []
+    window_tables = []
+    summaries = []
+    evaluations = []
+
+    for bdf in recordings:
+
+        print(f"\nProcessing: {bdf.stem}")
+
+        participant = bdf.parent.name
+
+        # Load CURATED EEG without additional filtering.
+        curated = load_eeg(bdf)
+
+        # Channel-level quality assessment.
+        channels = assess_channel_quality(
+            curated,
+            window_seconds=WINDOW_SECONDS,
+        )
+
+        # Temporal quality assessment.
+        windows = assess_windows(
+            curated,
+            window_seconds=WINDOW_SECONDS,
+        )
+
+        channels.insert(0, "recording", bdf.stem)
+        channels.insert(0, "participant", participant)
+
+        windows.insert(0, "recording", bdf.stem)
+        windows.insert(0, "participant", participant)
+
+        baseline_count = int(
+            channels["baseline_detector"].sum()
+        )
+
+        extended_count = int(
+            channels["extended_detector"].sum()
+        )
+
+        # Find the corresponding HABS PREPROCESSED file.
+        relative = bdf.relative_to(data_dir / "CURATED")
+
+        preprocessed_path = (
+            data_dir / "PREPROCESSED" / relative
+        )
+
+        reference_available = preprocessed_path.exists()
+
+        excluded = None
+        channels["habs_excluded"] = pd.NA
+
+        if reference_available:
+
+            preprocessed = load_eeg(preprocessed_path)
+
+            excluded = sorted(
+                set(curated.ch_names)
+                - set(preprocessed.ch_names)
+            )
+
+            channels["habs_excluded"] = (
+                channels["channel"].isin(excluded)
+            )
+
+            reference = channels["habs_excluded"]
+
+            # Compare both detection methods.
+            for method in [
+                "baseline_detector",
+                "extended_detector",
+            ]:
+
+                metrics = evaluate_detector(
+                    channels[method],
+                    reference,
+                )
+
+                evaluations.append({
+                    "participant": participant,
+                    "recording": bdf.stem,
+                    "method": method,
+                    **metrics,
+                })
+
+            del preprocessed
+
+        else:
+            print("No matching PREPROCESSED recording")
+
+        summaries.append({
+            "participant": participant,
             "recording": bdf.stem,
-            "participant": bdf.parent.name,
-            "seconds": round(float(table.seconds.iloc[0]), 1),
-            "electrodes": len(table),
-            "alpha_uV2_mean": float(table.alpha_uV2.mean()),
-            "strongest_channel": strongest.channel,
-            "strongest_uV2": float(strongest.alpha_uV2),
+            "sampling_rate": curated.info["sfreq"],
+            "duration_s": (
+                curated.n_times / curated.info["sfreq"]
+            ),
+            "n_channels": len(curated.ch_names),
+            "n_windows": windows["window"].nunique(),
+            "baseline_flagged": baseline_count,
+            "extended_flagged": extended_count,
+            "reference_available": reference_available,
+            "habs_excluded_count": (
+                len(excluded)
+                if excluded is not None
+                else np.nan
+            ),
+            "habs_excluded_channels": (
+                ",".join(excluded)
+                if excluded is not None
+                else pd.NA
+            ),
         })
-        print(f"  {bdf.stem}: {summary[-1]['alpha_uV2_mean']:.1f} uV^2 mean, "
-              f"strongest {strongest.channel} at {strongest.alpha_uV2:.1f}")
 
-    pd.DataFrame(summary).to_csv(out_dir / "alpha.tsv", sep="\t", index=False)
-    pd.concat(per_channel).to_csv(out_dir / "alpha_by_channel.tsv", sep="\t", index=False)
-    print(f"\nwrote alpha.tsv ({len(summary)} recordings) and alpha_by_channel.tsv")
+        channel_tables.append(channels)
+        window_tables.append(windows)
+
+        print(f"Baseline flagged: {baseline_count}")
+        print(f"Extended flagged: {extended_count}")
+        print(f"HABS excluded: {excluded}")
+
+        del curated
+
+    # Save all outputs in the platform's output directory.
+    pd.concat(
+        channel_tables,
+        ignore_index=True,
+    ).to_csv(
+        out_dir / "channel_quality.tsv",
+        sep="\t",
+        index=False,
+    )
+
+    pd.concat(
+        window_tables,
+        ignore_index=True,
+    ).to_csv(
+        out_dir / "window_quality.tsv",
+        sep="\t",
+        index=False,
+    )
+
+    pd.DataFrame(summaries).to_csv(
+        out_dir / "recording_summary.tsv",
+        sep="\t",
+        index=False,
+    )
+
+    evaluation_columns = [
+        "participant", "recording", "method",
+        "TP", "FP", "FN", "TN",
+        "precision", "recall", "f1",
+    ]
+
+    pd.DataFrame(
+        evaluations,
+        columns=evaluation_columns,
+    ).to_csv(
+        out_dir / "detector_evaluation.tsv",
+        sep="\t",
+        index=False,
+    )
+
+    print(f"\nAll results saved in {out_dir}")
